@@ -1,28 +1,23 @@
 # SlabDB
 
-SlabDB is a cloud-native, object-storage–backed storage engine built from scratch in C++.  
-It takes inspiration from LevelDB, RocksDB, SlateDB, DuckDB, Tantivy, and HNSW-based vector indexes — but is designed to be simple, modular, and modern.
+A relational database built from scratch in Rust, following the design of
+[Umbra](https://db.in.tum.de/~freitag/papers/p29-neumann-cidr20.pdf) (Neumann
+& Freitag, CIDR 2020):
 
-At its core, SlabDB is:
+- **Variable-size buffer pool** — pages come in power-of-two size classes
+  (64 KiB–8 MiB). Each class gets its own reserved virtual-memory region;
+  a single global budget counts *resident* bytes, and eviction returns
+  physical memory to the OS with `madvise` while the virtual slot stays
+  reserved.
+- **Query compilation to machine code** — plans will be compiled rather than
+  interpreted (Cranelift backend planned), with an interpreter tier for
+  low-latency startup.
+- **Morsel-driven parallelism** — execution will parallelize over small
+  tuple ranges ("morsels") pulled by worker threads, NUMA/core-count aware.
 
-- **An LSM-based key–value storage engine** with memtables, WAL, and immutable SST segments.
-- **Object-storage–first**: S3/MinIO/GCS become the durable source of truth; local disk acts as a performance cache.
-- **Modular indexing system** for point lookups, range scans, full-text search, and approximate nearest neighbor (ANN).
-- **A SQL query layer** that parses SQL and compiles it into low-level operations over LSM tables and secondary indexes.
+## Running
 
-SlabDB is not trying to be a general-purpose distributed database. It is for learning purposes.
-
-- Cloud-native LSM designs
-- Multi-index query planning
-- ANN + FTS integration
-- Custom SQL execution engines
-- Modern C++ systems development
-
-## Project Goals
-
-- Build a readable, approachable LSM implementation in C++
-- Use object storage as the durable ground-truth without assuming local disk persistence
-- Add pluggable index types (secondary, inverted, ANN)
-- Expose a SQL interface through a custom execution engine
-- Support multi-node safe compaction using object-store semantics
-- Keep the codebase educational, modular, and well-tested
+```sh
+cargo test        # unit + concurrency tests
+cargo run         # tiny demo: allocate, write, flush, re-read a page
+```
