@@ -1,0 +1,12 @@
+[package]
+name = "slabdb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+parking_lot = "0.12"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
