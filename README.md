@@ -9,9 +9,10 @@ A relational database built from scratch in Rust, following the design of
   a single global budget counts *resident* bytes, and eviction returns
   physical memory to the OS with `madvise` while the virtual slot stays
   reserved.
-- **Query compilation to machine code** — plans will be compiled rather than
-  interpreted (Cranelift backend planned), with an interpreter tier for
-  low-latency startup.
+- **Query compilation to machine code** — plans are compiled rather than
+  interpreted, through our own query IR and a direct machine-code backend,
+  with an interpreter tier for low-latency startup. (Umbra's design: a custom
+  backend for compile latency, not LLVM.)
 - **Morsel-driven parallelism** — execution will parallelize over small
   tuple ranges ("morsels") pulled by worker threads, NUMA/core-count aware.
 
