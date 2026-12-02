@@ -60,8 +60,9 @@ exactly the design we are not using.
 A slot in a size class's region that can hold one page.
 
 **German string**:
-The 16-byte string representation: 4-byte length, 4-byte prefix, and either
-8 inline bytes or a pointer plus storage class. Named for its origin in Umbra.
+The 16-byte string representation: 4-byte length, then either 12 inline bytes,
+or a 4-byte prefix plus an 8-byte pointer or offset with a 2-bit storage class.
+Named for its origin in Umbra.
 _Avoid_: Umbra string, short string optimisation.
 
 **Data block**:
