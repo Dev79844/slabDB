@@ -4,7 +4,7 @@ SlabDB is a relational database built from scratch in Rust, following the
 architecture of [Umbra](https://db.in.tum.de/~freitag/papers/p29-neumann-cidr20.pdf)
 (Neumann & Freitag, CIDR 2020) and its lineage (HyPer, LeanStore).
 The papers behind each milestone are listed in [RESOURCES.md](./RESOURCES.md);
-the glossary is [CONTEXT.md](./CONTEXT.md) and the decisions are in `docs/adr/`.
+the glossary is [GLOSSARY.md](./GLOSSARY.md) and the decisions are in `docs/adr/`.
 
 ---
 

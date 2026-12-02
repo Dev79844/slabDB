@@ -25,7 +25,7 @@ tuple in registers across every operator, tuple-at-a-time, push-based.
 - The boundary is **at the scan**: tuple-at-a-time above it, block-at-a-time at
   and below it (data-block decode, decompression, SMA pruning). Batch-oriented
   work below the scan is not a partial adoption of the vectorised model, and
-  `CONTEXT.md` reserves the word "vectorised" for the model we rejected so the
+  `GLOSSARY.md` reserves the word "vectorised" for the model we rejected so the
   line stays visible.
 - M5's interpreted executor must be written push-based and morsel-shaped, so
   that M6 (parallelism) and M9 (codegen) are additions rather than rewrites.
