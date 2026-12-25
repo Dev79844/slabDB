@@ -1,0 +1,207 @@
+//! Bound query plans. Types are checked and columns are tuple positions.
+//!
+//! A plan is the seam between the front end and execution: the interpreter in
+//! [`crate::exec`] reads it today, and code generation (M9) can start from
+//! the same tree.
+
+use std::cmp::Ordering;
+
+use thiserror::Error;
+
+pub use crate::sql::ast::{AggFunc, ArithOp, CmpOp};
+use crate::value::Value;
+
+/// A run-time error in an expression. Small, because every evaluation in the
+/// inner loop returns a `Result` with it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Error)]
+pub enum EvalError {
+    #[error("a number is out of range")]
+    Overflow,
+    #[error("division by zero")]
+    DivisionByZero,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr<'q> {
+    /// A position in the input tuple.
+    Column(usize),
+    Const(Value<'q>),
+    Cmp(CmpOp, Box<Expr<'q>>, Box<Expr<'q>>),
+    Arith(ArithOp, Box<Expr<'q>>, Box<Expr<'q>>),
+    And(Box<Expr<'q>>, Box<Expr<'q>>),
+    Or(Box<Expr<'q>>, Box<Expr<'q>>),
+    Not(Box<Expr<'q>>),
+    Neg(Box<Expr<'q>>),
+    IsNull(Box<Expr<'q>>),
+    ToDouble(Box<Expr<'q>>),
+}
+
+impl<'q> Expr<'q> {
+    pub fn eval<'a>(&self, row: &[Value<'a>]) -> Result<Value<'a>, EvalError>
+    where
+        'q: 'a,
+    {
+        Ok(match self {
+            Expr::Column(i) => row[*i],
+            Expr::Const(v) => *v,
+            Expr::Cmp(op, l, r) => {
+                let (l, r) = (l.eval(row)?, r.eval(row)?);
+                if l.is_null() || r.is_null() {
+                    return Ok(Value::Null);
+                }
+                Value::Bool(match op {
+                    CmpOp::Eq => l == r,
+                    CmpOp::Ne => l != r,
+                    CmpOp::Lt => l.cmp(&r) == Ordering::Less,
+                    CmpOp::Le => l.cmp(&r) != Ordering::Greater,
+                    CmpOp::Gt => l.cmp(&r) == Ordering::Greater,
+                    CmpOp::Ge => l.cmp(&r) != Ordering::Less,
+                })
+            }
+            Expr::Arith(op, l, r) => arith(*op, l.eval(row)?, r.eval(row)?)?,
+            // SQL's three-valued logic: a NULL operand is "unknown".
+            Expr::And(l, r) => match l.eval(row)? {
+                Value::Bool(false) => Value::Bool(false),
+                l => match r.eval(row)? {
+                    Value::Bool(true) => l,
+                    r => r_or_null(r, l),
+                },
+            },
+            Expr::Or(l, r) => match l.eval(row)? {
+                Value::Bool(true) => Value::Bool(true),
+                l => match r.eval(row)? {
+                    Value::Bool(false) => l,
+                    r => r_or_null(r, l),
+                },
+            },
+            Expr::Not(e) => match e.eval(row)? {
+                Value::Bool(v) => Value::Bool(!v),
+                v => v,
+            },
+            Expr::Neg(e) => match e.eval(row)? {
+                Value::Int(v) => Value::Int(v.checked_neg().ok_or(EvalError::Overflow)?),
+                Value::Double(v) => Value::Double(-v),
+                v => v,
+            },
+            Expr::IsNull(e) => Value::Bool(e.eval(row)?.is_null()),
+            Expr::ToDouble(e) => match e.eval(row)? {
+                Value::Int(v) => Value::Double(v as f64),
+                v => v,
+            },
+        })
+    }
+
+    /// True if the expression is true; both false and NULL reject a row.
+    pub fn accepts<'a>(&self, row: &[Value<'a>]) -> Result<bool, EvalError>
+    where
+        'q: 'a,
+    {
+        Ok(matches!(self.eval(row)?, Value::Bool(true)))
+    }
+
+    /// Calls `f` on each tuple position that the expression reads.
+    pub fn visit_columns(&mut self, f: &mut impl FnMut(&mut usize)) {
+        match self {
+            Expr::Column(i) => f(i),
+            Expr::Const(_) => {}
+            Expr::Cmp(_, l, r) | Expr::Arith(_, l, r) | Expr::And(l, r) | Expr::Or(l, r) => {
+                l.visit_columns(f);
+                r.visit_columns(f);
+            }
+            Expr::Not(e) | Expr::Neg(e) | Expr::IsNull(e) | Expr::ToDouble(e) => {
+                e.visit_columns(f)
+            }
+        }
+    }
+}
+
+/// The right operand decides an AND or OR, unless it is not decisive itself:
+/// for AND, `r` is false or NULL here; for OR, true or NULL.
+fn r_or_null<'a>(r: Value<'a>, l: Value<'a>) -> Value<'a> {
+    match (r, l) {
+        (Value::Bool(v), _) => Value::Bool(v),
+        _ => Value::Null,
+    }
+}
+
+fn arith<'a>(op: ArithOp, l: Value<'a>, r: Value<'a>) -> Result<Value<'a>, EvalError> {
+    use EvalError::*;
+    Ok(match (l, r) {
+        (Value::Null, _) | (_, Value::Null) => Value::Null,
+        (Value::Double(l), Value::Double(r)) => Value::Double(match op {
+            ArithOp::Add => l + r,
+            ArithOp::Sub => l - r,
+            ArithOp::Mul => l * r,
+            ArithOp::Div if r == 0.0 => return Err(DivisionByZero),
+            ArithOp::Div => l / r,
+        }),
+        (Value::Int(l), Value::Int(r)) => Value::Int(
+            match op {
+                ArithOp::Add => l.checked_add(r),
+                ArithOp::Sub => l.checked_sub(r),
+                ArithOp::Mul => l.checked_mul(r),
+                ArithOp::Div if r == 0 => return Err(DivisionByZero),
+                ArithOp::Div => l.checked_div(r),
+            }
+            .ok_or(Overflow)?,
+        ),
+        (Value::Date(l), Value::Date(r)) => Value::Int(l as i64 - r as i64),
+        (Value::Date(l), Value::Int(r)) => {
+            let days = match op {
+                ArithOp::Add => (l as i64).checked_add(r),
+                _ => (l as i64).checked_sub(r),
+            };
+            Value::Date(days.and_then(|d| i32::try_from(d).ok()).ok_or(Overflow)?)
+        }
+        _ => unreachable!("the binder checked the operand types"),
+    })
+}
+
+/// `column op constant`, tested against SMAs to skip whole blocks.
+#[derive(Clone, Debug)]
+pub struct PruneTerm {
+    /// Position in the scan's output tuple.
+    pub column: usize,
+    pub op: CmpOp,
+    pub key: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Aggregate<'q> {
+    pub func: AggFunc,
+    /// `None` counts rows.
+    pub arg: Option<Expr<'q>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Plan<'q> {
+    /// Emits the given table columns of rows that pass the filter.
+    Scan {
+        table: String,
+        columns: Vec<usize>,
+        filter: Option<Expr<'q>>,
+        prune: Vec<PruneTerm>,
+    },
+    /// Emits build tuple ++ probe tuple. No keys means a cross product.
+    HashJoin {
+        build: Box<Plan<'q>>,
+        probe: Box<Plan<'q>>,
+        build_keys: Vec<Expr<'q>>,
+        probe_keys: Vec<Expr<'q>>,
+        residual: Option<Expr<'q>>,
+    },
+    /// Emits group keys ++ aggregates.
+    Aggregate { input: Box<Plan<'q>>, groups: Vec<Expr<'q>>, aggregates: Vec<Aggregate<'q>> },
+}
+
+/// A complete `SELECT`: a plan, and the final projection, sort and limit.
+#[derive(Clone, Debug)]
+pub struct Query<'q> {
+    pub plan: Plan<'q>,
+    /// The output columns, then the sort keys.
+    pub projection: Vec<Expr<'q>>,
+    pub names: Vec<String>,
+    /// For each sort key: true for descending.
+    pub descending: Vec<bool>,
+    pub limit: Option<usize>,
+}

@@ -183,9 +183,9 @@ impenetrable, there is usually a post covering the same ground.
 
 ## Which reading unblocks which open question
 
-| Open question | Read |
-|---|---|
-| **Q5** — hand-written SQL front end? | None — this is a taste decision, not a fact. |
-| **Q6** — what does the M5 interpreter interpret? | Tidy Tuples §4–5; Adaptive Execution (all of it). |
-| **Q7** — which ISA first? | Tidy Tuples §6 — how much of Umbra's backend is ISA-specific. |
-| **Q8** — is a data block a buffer-managed page? | Umbra CIDR 2020 §3; Data Blocks §3. |
+| Question | Read | Status |
+|---|---|---|
+| **Q5** — hand-written SQL front end? | None — this is a taste decision, not a fact. | Yes (ROADMAP P1). |
+| **Q6** — what does the M5 interpreter interpret? | Tidy Tuples §4–5; Adaptive Execution (all of it). | The bound plan (`src/plan.rs`). An IR comes with M9. |
+| **Q7** — which ISA first? | Tidy Tuples §6 — how much of Umbra's backend is ISA-specific. | Open. |
+| **Q8** — is a data block a buffer-managed page? | Umbra CIDR 2020 §3; Data Blocks §3. | Yes: one page of the smallest size class that fits. |

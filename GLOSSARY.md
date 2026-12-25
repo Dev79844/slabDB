@@ -44,6 +44,10 @@ that decision drew.
 A small, fixed-size range of tuples within a pipeline that a worker thread
 claims as one unit of work. The unit of parallel scheduling.
 
+**Sink**:
+The end of a pipeline: a pipeline breaker's per-worker state. Workers fill
+their own sinks without locks, and the sinks are merged when the pipeline ends.
+
 ### Storage
 
 **Size class**:
@@ -61,7 +65,9 @@ A slot in a size class's region that can hold one page.
 
 **German string**:
 The 16-byte string representation: 4-byte length, then either 12 inline bytes,
-or a 4-byte prefix plus an 8-byte pointer or offset with a 2-bit storage class.
+or a 4-byte prefix plus an 8-byte pointer (in memory) or offset (in a data
+block). Umbra also tags the pointer with a 2-bit storage class; here the Rust
+lifetime has that role.
 Named for its origin in Umbra.
 _Avoid_: Umbra string, short string optimisation.
 
@@ -69,6 +75,10 @@ _Avoid_: Umbra string, short string optimisation.
 The unit of columnar table storage: a chunk of rows, per-column compressed,
 carrying small materialised aggregates. The base-table format.
 _Avoid_: page — a data block is not a B+-tree node (see below).
+
+**Tail**:
+The rows of a table that are not in a data block yet. It is kept in memory and
+sealed into a data block when it is full, and at each checkpoint.
 
 **Small materialised aggregate (SMA)**:
 Per-data-block min/max (and related) summaries used to prune a block from a

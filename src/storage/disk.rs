@@ -100,6 +100,18 @@ impl DiskManager {
         Ok(())
     }
 
+    /// Reads only the first `buf.len()` bytes of a page, bypassing the pool.
+    pub fn read_prefix(&self, pid: PageId, buf: &mut [u8]) -> DbResult<()> {
+        let cf = self.class(pid.size_class())?;
+        cf.file.read_exact_at(buf, pid.index() * pid.byte_size() as u64)?;
+        Ok(())
+    }
+
+    /// Number of pages in a size class, including freed ones.
+    pub fn page_count(&self, size_class: u8) -> DbResult<u64> {
+        Ok(self.class(size_class)?.state.lock().next_index)
+    }
+
     /// Writes a full page from `buf`, which must be exactly the page's size.
     pub fn write_page(&self, pid: PageId, buf: &[u8]) -> DbResult<()> {
         debug_assert_eq!(buf.len(), pid.byte_size());

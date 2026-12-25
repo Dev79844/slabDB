@@ -72,21 +72,25 @@ An Umbra clone that is slow has missed the point. The numbers must exist
 | #    | Milestone           | Deliverable | Done when |
 |------|---------------------|-------------|-----------|
 | M0   | Buffer manager      | Size classes, per-class `mmap` regions, global resident-byte budget, `madvise` eviction | ✅ shipped |
-| M1   | Type system         | Scalar types, NULL handling, **German strings** (16 bytes: length, 4-byte prefix, pointer-or-inline, storage class), comparison and hashing | Every type round-trips and compares; the string prefix fast path is proven by test |
+| M1   | Type system         | Scalar types, NULL handling, **German strings** (16 bytes: length, 4-byte prefix, pointer-or-inline, storage class), comparison and hashing | ✅ shipped. Every type round-trips and compares; the string prefix fast path is proven by test |
 | M2   | B+-tree             | Optimistic lock coupling — which forces the buffer-manager rework: **pointer swizzling** and **versioned latches** replacing the global mutex | Multi-threaded insert/lookup/scan stress test passes; no global mutex on the read path |
-| M3   | Table storage       | Chunked columnar data blocks, per-block lightweight compression, small materialized aggregates (SMAs) for scan pruning, TIDs | A 10M-row table builds and scans with predicate pruning |
-| M4   | SQL front end       | Hand-written lexer, recursive-descent parser (Pratt for expressions), catalog, binder producing relational algebra | Parses and binds a TPC-H-shaped subset |
-| M5   | Executor v1         | Push-based interpreted pipelines: scan, filter, project, hash join, hash aggregate, sort, limit | **First end-to-end `SELECT`.** The "it's a database" moment |
-| M6   | Parallelism         | Morsel-driven task scheduler, work-stealing worker pool, parallel scan/join/aggregate | Near-linear scaling on a multi-core aggregation |
+| M3   | Table storage       | Chunked columnar data blocks, per-block lightweight compression, small materialized aggregates (SMAs) for scan pruning, TIDs | 🔶 MVP shipped, without compression and TIDs. A 10M-row table builds and scans with predicate pruning |
+| M4   | SQL front end       | Hand-written lexer, recursive-descent parser (Pratt for expressions), catalog, binder producing relational algebra | ✅ MVP subset shipped. Parses and binds a TPC-H-shaped subset |
+| M5   | Executor v1         | Push-based interpreted pipelines: scan, filter, project, hash join, hash aggregate, sort, limit | ✅ shipped. **First end-to-end `SELECT`.** The "it's a database" moment |
+| M6   | Parallelism         | Morsel-driven task scheduler, work-stealing worker pool, parallel scan/join/aggregate | 🔶 MVP shipped: shared morsel counter, serial merge; scaling not measured. Near-linear scaling on a multi-core aggregation |
 | M7   | Transactions        | HyPer-style MVCC (undo-buffer version chains), WAL, group commit, recovery | Crash-injection test recovers to a consistent state |
 | M8   | Optimizer           | Arbitrary subquery unnesting, sampling-based cardinality estimation, DPhyp join ordering with greedy fallback | TPC-H plans are sane; measurable speedup over M5 plans |
 | M9   | Codegen             | Own IR and machine-code backend, adaptive tier switching against the M5 interpreter | The compiled tier beats the interpreter past a measured crossover point |
 
 ### Sequencing rationale
 
-- **M2 before M3.** The B+-tree is what forces the buffer manager's real
-  concurrency design. Doing that rework at 1,000 lines is far cheaper than at
-  20,000.
+- **MVP first, M2 after it.** The MVP is a thin slice through M1, M3, M4, M5
+  and M6 that runs SQL from end to end. M2 was planned before M3, to rework
+  the buffer manager while the code is small. We changed the order because a
+  scan fixes one page per 65,536 rows, so the global mutex is not on its hot
+  path. The cost: point lookups scan the table, and cold reads are serial,
+  because the mutex is held during I/O.
+- **M2 before M7.** Transactions need point access to tuples.
 - **M7 after M6.** MVCC's design depends on knowing how workers touch tuples.
 - **M9 last, always.** A compiler with nothing to compile is a toy.
 

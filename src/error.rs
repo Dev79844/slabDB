@@ -27,6 +27,21 @@ pub enum DbError {
 
     #[error("invalid slot id {0}")]
     InvalidSlot(u32),
+
+    #[error("syntax error: {0}")]
+    Syntax(String),
+
+    #[error("{0}")]
+    Bind(String),
+
+    #[error("{0}")]
+    Execution(String),
+
+    #[error(transparent)]
+    Eval(#[from] crate::plan::EvalError),
+
+    #[error("database is corrupt: {0}")]
+    Corrupt(String),
 }
 
 pub type DbResult<T> = Result<T, DbError>;
