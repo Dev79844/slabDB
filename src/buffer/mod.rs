@@ -214,6 +214,11 @@ impl BufferManager {
     /// Fixes a page for shared (read) access.
     pub fn fix_read(&self, pid: PageId) -> DbResult<PageReadGuard<'_>> {
         let slot = self.pin_frame(pid)?;
+        Ok(self.read_guard(pid, slot))
+    }
+
+    /// Latches a frame that the caller has pinned; the guard takes over the pin.
+    fn read_guard(&self, pid: PageId, slot: u32) -> PageReadGuard<'_> {
         let class = pid.size_class() as usize;
         let frame = &self.frames[class][slot as usize];
         let guard = frame.latch.read();
@@ -222,7 +227,7 @@ impl BufferManager {
         let data = unsafe {
             std::slice::from_raw_parts(self.regions[class].slot_ptr(slot), pid.byte_size())
         };
-        Ok(PageReadGuard { frame, _latch: guard, data })
+        PageReadGuard { frame, _latch: guard, data }
     }
 
     /// Fixes a page for exclusive (write) access and marks it dirty.
@@ -240,24 +245,38 @@ impl BufferManager {
     }
 
     /// Writes back all dirty resident pages and fsyncs.
+    ///
+    /// The global mutex is never held while waiting for a page latch: a
+    /// writer may hold that latch and need the mutex to fix its next page.
+    /// The calling thread must not hold a write guard itself.
     pub fn flush_all(&self) -> DbResult<()> {
-        let inner = self.inner.lock();
-        for (&pid, &slot) in &inner.page_table {
-            let class = pid.size_class() as usize;
-            let frame = &self.frames[class][slot as usize];
-            if frame.dirty.swap(false, Ordering::Relaxed) {
-                // Take the read latch so we never snapshot a half-written page.
-                let _latch = frame.latch.read();
-                // SAFETY: slot is resident (it's in the page table) and the
-                // read latch excludes writers.
-                let data = unsafe {
-                    std::slice::from_raw_parts(self.regions[class].slot_ptr(slot), pid.byte_size())
-                };
-                self.disk.write_page(pid, data)?;
-            }
+        let resident: Vec<PageId> = self.inner.lock().page_table.keys().copied().collect();
+        for pid in resident {
+            // A page that is gone by now was written back by its eviction.
+            let Some(slot) = self.pin_resident(pid) else { continue };
+            let guard = self.read_guard(pid, slot);
+            self.write_back(pid, guard.frame, &guard)?;
         }
-        drop(inner);
         self.disk.sync()
+    }
+
+    /// Writes a page if it is dirty. The page stays dirty if the write fails,
+    /// so that a later flush tries again. The caller excludes writers.
+    fn write_back(&self, pid: PageId, frame: &Frame, data: &[u8]) -> DbResult<()> {
+        if frame.dirty.swap(false, Ordering::Relaxed)
+            && let Err(e) = self.disk.write_page(pid, data)
+        {
+            frame.dirty.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn pin_resident(&self, pid: PageId) -> Option<u32> {
+        let inner = self.inner.lock();
+        let slot = *inner.page_table.get(&pid)?;
+        self.frames[pid.size_class() as usize][slot as usize].pin.fetch_add(1, Ordering::Relaxed);
+        Some(slot)
     }
 
     /// Bytes of physical memory currently accounted to resident pages.
@@ -319,13 +338,14 @@ impl BufferManager {
                 continue;
             }
 
-            if frame.dirty.swap(false, Ordering::Relaxed) {
-                // SAFETY: pin == 0 and new pins require the mutex we hold,
-                // so nothing can touch the contents concurrently.
-                let data = unsafe {
-                    std::slice::from_raw_parts(self.regions[class].slot_ptr(slot), pid.byte_size())
-                };
-                self.disk.write_page(pid, data)?;
+            // SAFETY: pin == 0 and new pins require the mutex we hold, so
+            // nothing can touch the contents concurrently.
+            let data = unsafe {
+                std::slice::from_raw_parts(self.regions[class].slot_ptr(slot), pid.byte_size())
+            };
+            if let Err(e) = self.write_back(pid, frame, data) {
+                inner.fifo.push_back(pid);
+                return Err(e);
             }
 
             inner.page_table.remove(&pid);
@@ -539,5 +559,33 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn flush_does_not_block_a_writer_that_fixes_a_second_page() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let (_dir, bm) = make_bm(MAX_PAGE_SIZE);
+        let bm = Arc::new(bm);
+        let (a, b) = (bm.allocate_page(0).unwrap(), bm.allocate_page(0).unwrap());
+        let (held_tx, held) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let writer = Arc::clone(&bm);
+        std::thread::spawn(move || {
+            let _a = writer.fix_write(a).unwrap();
+            held_tx.send(()).unwrap();
+            // Gives the flush time to reach the latch on page A.
+            std::thread::sleep(Duration::from_millis(100));
+            let _b = writer.fix_write(b).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        held.recv().unwrap();
+        let flusher = Arc::clone(&bm);
+        std::thread::spawn(move || flusher.flush_all().unwrap());
+        let finished = done.recv_timeout(Duration::from_secs(5)).is_ok();
+        if !finished {
+            std::mem::forget(bm); // Drop would flush, and block as well.
+        }
+        assert!(finished, "flush_all and the writer are deadlocked");
     }
 }
