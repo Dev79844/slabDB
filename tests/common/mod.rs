@@ -1,38 +1,14 @@
-//! TPC-H-shaped data and queries, shared by the tests and the benchmark.
-//! The data is small and random, but it is the same for each run.
+//! TPC-H data and queries, shared by the tests and the benchmark: small random
+//! data that is the same for each run, and official data from `tpchgen`.
 
 use std::io::Write;
 use std::path::Path;
 
 use slabdb::db::Database;
 
-/// TPC-H Q1, Q3 and Q6. Two changes from the specification: `date - interval`
-/// is a date literal, and `0.06 - 0.01` and `0.06 + 0.01` are written as 0.05
-/// and 0.07, because SlabDB has DOUBLE but no DECIMAL, and in binary
-/// floating point 0.06 + 0.01 is less than 0.07.
-pub const Q1: &str = "
-    SELECT l_returnflag, l_linestatus, sum(l_quantity) AS sum_qty,
-           sum(l_extendedprice) AS sum_base_price,
-           sum(l_extendedprice * (1 - l_discount)) AS sum_disc_price,
-           sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS sum_charge,
-           avg(l_quantity) AS avg_qty, avg(l_extendedprice) AS avg_price,
-           avg(l_discount) AS avg_disc, count(*) AS count_order
-    FROM lineitem WHERE l_shipdate <= date '1998-09-02'
-    GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus";
-
-pub const Q3: &str = "
-    SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue,
-           o_orderdate, o_shippriority
-    FROM customer, orders, lineitem
-    WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey
-      AND o_orderdate < date '1995-03-15' AND l_shipdate > date '1995-03-15'
-    GROUP BY l_orderkey, o_orderdate, o_shippriority
-    ORDER BY revenue DESC, o_orderdate LIMIT 10";
-
-pub const Q6: &str = "
-    SELECT sum(l_extendedprice * l_discount) AS revenue FROM lineitem
-    WHERE l_shipdate >= date '1994-01-01' AND l_shipdate < date '1995-01-01'
-      AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24";
+pub const Q1: &str = include_str!("../../tpch/q01.sql");
+pub const Q3: &str = include_str!("../../tpch/q03.sql");
+pub const Q6: &str = include_str!("../../tpch/q06.sql");
 
 pub const SCHEMA: &str = "
     CREATE TABLE customer (c_custkey BIGINT, c_name TEXT, c_mktsegment TEXT);
@@ -142,4 +118,34 @@ pub fn load(db: &mut Database, dir: &Path, orders: usize) -> Data {
         db.execute(&format!("COPY {table} FROM '{}' DELIMITER '|'", path.display())).unwrap();
     }
     data
+}
+
+/// The query with this number, 1 to 22, from the files in `tpch/`.
+pub fn query(number: usize) -> String {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tpch");
+    std::fs::read_to_string(format!("{dir}/q{number:02}.sql")).unwrap()
+}
+
+/// Creates all eight tables and loads the official data. At most one table is
+/// on disk as text at a time.
+pub fn load_official(db: &mut Database, dir: &Path, scale: f64) {
+    use tpchgen::generators::*;
+
+    db.execute(include_str!("../../tpch/schema.sql")).unwrap();
+    let path = dir.join("table.tbl");
+    macro_rules! load {
+        ($($table:literal $generator:ident),*) => {$(
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            for row in $generator::new(scale, 1, 1).iter() {
+                writeln!(file, "{row}").unwrap();
+            }
+            file.flush().unwrap();
+            let copy = format!("COPY {} FROM '{}' DELIMITER '|'", $table, path.display());
+            db.execute(&copy).unwrap();
+        )*};
+    }
+    load!("region" RegionGenerator, "nation" NationGenerator, "supplier" SupplierGenerator,
+        "part" PartGenerator, "partsupp" PartSuppGenerator, "customer" CustomerGenerator,
+        "orders" OrderGenerator, "lineitem" LineItemGenerator);
+    std::fs::remove_file(&path).unwrap();
 }

@@ -1,5 +1,6 @@
-//! End-to-end acceptance test: TPC-H Q1, Q3 and Q6 on tables larger than the
-//! buffer pool, compared with a direct calculation over the generated rows.
+//! End-to-end acceptance tests: TPC-H Q1, Q3 and Q6 on tables larger than the
+//! buffer pool, compared with a direct calculation over the generated rows,
+//! and all 22 queries on official data, compared with the official answers.
 
 mod common;
 
@@ -101,4 +102,56 @@ fn tpch_results_are_correct_also_after_a_restart() {
     let budget = 2 * MAX_PAGE_SIZE;
     assert!(size > budget as u64, "the data must not fit in the pool: {size}");
     check(&mut Database::open(&db_dir, budget).unwrap());
+}
+
+/// Compares a result with an official answer, which has a header line and
+/// numbers with two decimals. It cuts long comments to 25 characters.
+fn check_answer(number: usize, found: &[Vec<Datum>], answer: &str) -> Result<(), String> {
+    let expected: Vec<Vec<&str>> = answer
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .skip(1)
+        .map(|l| l.split('|').map(str::trim).collect())
+        .collect();
+    if found.len() != expected.len() {
+        return Err(format!("{} rows, expected {}", found.len(), expected.len()));
+    }
+    for (row, (found, expected)) in found.iter().zip(&expected).enumerate() {
+        assert_eq!(found.len(), expected.len(), "column count");
+        for (f, e) in found.iter().zip(expected) {
+            let equal = match f {
+                Datum::Double(f) => (f - e.parse::<f64>().unwrap()).abs() <= 0.01,
+                Datum::Text(f) if e.len() >= 23 => f.trim().starts_with(e),
+                // The crate cuts the keys in this answer to 4 digits.
+                Datum::Int(f) if number == 11 => f.to_string().starts_with(e),
+                f => f.to_string().trim() == *e,
+            };
+            if !equal {
+                return Err(format!("row {row}: {f} != {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without --release")]
+fn all_queries_give_the_official_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path().join("db"), 512 << 20).unwrap();
+    common::load_official(&mut db, dir.path(), 1.0);
+    let mut failures = Vec::new();
+    for number in 1..=22 {
+        let answer = match number {
+            // The crate has 348406.02. Exact decimal arithmetic on the same
+            // data gives 348406.054.
+            17 => "avg_yearly\n348406.05",
+            _ => tpchgen::q_and_a::answers_sf1::answer(number as i32).unwrap(),
+        };
+        let result = db.execute(&common::query(number)).map_err(|e| e.to_string());
+        if let Err(e) = result.and_then(|r| check_answer(number, &r.rows, answer)) {
+            failures.push(format!("Q{number}: {e}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

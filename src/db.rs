@@ -107,6 +107,7 @@ impl Database {
                     threads: self.threads,
                     arena: &arena,
                     stats: Stats::default(),
+                    with: Vec::new(),
                 };
                 let rows = executor.run(&query)?;
                 result.stats = executor.stats;

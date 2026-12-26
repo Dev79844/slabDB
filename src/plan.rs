@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use thiserror::Error;
 
 pub use crate::sql::ast::{AggFunc, ArithOp, CmpOp};
-use crate::value::Value;
+use crate::value::{Value, year};
 
 /// A run-time error in an expression. Small, because every evaluation in the
 /// inner loop returns a `Result` with it.
@@ -34,6 +34,12 @@ pub enum Expr<'q> {
     Neg(Box<Expr<'q>>),
     IsNull(Box<Expr<'q>>),
     ToDouble(Box<Expr<'q>>),
+    /// `%` matches any text and `_` matches one character.
+    Like(Box<Expr<'q>>, Vec<u8>),
+    Year(Box<Expr<'q>>),
+    /// First character, counted from 0, and number of characters.
+    Substring(Box<Expr<'q>>, usize, usize),
+    Case(Vec<(Expr<'q>, Expr<'q>)>, Box<Expr<'q>>),
 }
 
 impl<'q> Expr<'q> {
@@ -88,6 +94,26 @@ impl<'q> Expr<'q> {
                 Value::Int(v) => Value::Double(v as f64),
                 v => v,
             },
+            Expr::Like(e, pattern) => match e.eval(row)? {
+                Value::Text(s) => Value::Bool(like(s.as_bytes(), pattern)),
+                v => v,
+            },
+            Expr::Year(e) => match e.eval(row)? {
+                Value::Date(day) => Value::Int(year(day)),
+                v => v,
+            },
+            Expr::Substring(e, from, count) => match e.eval(row)? {
+                Value::Text(s) => Value::Text(s.substring(*from, *count)),
+                v => v,
+            },
+            Expr::Case(branches, otherwise) => {
+                for (condition, result) in branches {
+                    if condition.accepts(row)? {
+                        return result.eval(row);
+                    }
+                }
+                otherwise.eval(row)?
+            }
         })
     }
 
@@ -108,8 +134,19 @@ impl<'q> Expr<'q> {
                 l.visit_columns(f);
                 r.visit_columns(f);
             }
-            Expr::Not(e) | Expr::Neg(e) | Expr::IsNull(e) | Expr::ToDouble(e) => {
-                e.visit_columns(f)
+            Expr::Not(e)
+            | Expr::Neg(e)
+            | Expr::IsNull(e)
+            | Expr::ToDouble(e)
+            | Expr::Like(e, _)
+            | Expr::Year(e)
+            | Expr::Substring(e, ..) => e.visit_columns(f),
+            Expr::Case(branches, otherwise) => {
+                for (condition, result) in branches {
+                    condition.visit_columns(f);
+                    result.visit_columns(f);
+                }
+                otherwise.visit_columns(f);
             }
         }
     }
@@ -122,6 +159,40 @@ fn r_or_null<'a>(r: Value<'a>, l: Value<'a>) -> Value<'a> {
         (Value::Bool(v), _) => Value::Bool(v),
         _ => Value::Null,
     }
+}
+
+/// Matches a text against a `LIKE` pattern. After a mismatch, only the last
+/// `%` can take more text, so there is one place to go back to.
+fn like(text: &[u8], pattern: &[u8]) -> bool {
+    // Bytes of the UTF-8 character that starts at `t`.
+    let character = |t: usize| {
+        1 + text[t + 1..].iter().take_while(|&&b| b & 0xC0 == 0x80).count()
+    };
+    let (mut t, mut p) = (0, 0);
+    let mut retry = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'%') => {
+                p += 1;
+                retry = Some((t, p));
+            }
+            Some(b'_') => {
+                t += character(t);
+                p += 1;
+            }
+            Some(&b) if b == text[t] => {
+                t += 1;
+                p += 1;
+            }
+            _ => {
+                let Some((from, after)) = retry else { return false };
+                t = from + character(from);
+                p = after;
+                retry = Some((t, p));
+            }
+        }
+    }
+    pattern[p..].iter().all(|&b| b == b'%')
 }
 
 fn arith<'a>(op: ArithOp, l: Value<'a>, r: Value<'a>) -> Result<Value<'a>, EvalError> {
@@ -173,6 +244,22 @@ pub struct Aggregate<'q> {
     pub arg: Option<Expr<'q>>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    /// Emits build tuple ++ probe tuple.
+    Inner,
+    /// Emits probe tuple ++ build tuple. A probe tuple without a match gets
+    /// NULLs. A subquery that gives one value is joined in this way.
+    Left,
+    /// Emits the probe tuples that have a match: `EXISTS` and `IN`.
+    Semi,
+    /// Emits the probe tuples that have no match: `NOT EXISTS`.
+    Anti,
+    /// `NOT IN`: as `Anti`, but a NULL on one of the sides makes the
+    /// comparison unknown, and an unknown result rejects the tuple.
+    NotIn,
+}
+
 #[derive(Clone, Debug)]
 pub enum Plan<'q> {
     /// Emits the given table columns of rows that pass the filter.
@@ -182,8 +269,10 @@ pub enum Plan<'q> {
         filter: Option<Expr<'q>>,
         prune: Vec<PruneTerm>,
     },
-    /// Emits build tuple ++ probe tuple. No keys means a cross product.
+    /// No keys means that all pairs match. The residual reads the tuple that
+    /// `Inner` or `Left` emits; the semi and anti joins use the layout of `Left`.
     HashJoin {
+        kind: JoinKind,
         build: Box<Plan<'q>>,
         probe: Box<Plan<'q>>,
         build_keys: Vec<Expr<'q>>,
@@ -192,11 +281,18 @@ pub enum Plan<'q> {
     },
     /// Emits group keys ++ aggregates.
     Aggregate { input: Box<Plan<'q>>, groups: Vec<Expr<'q>>, aggregates: Vec<Aggregate<'q>> },
+    Filter { input: Box<Plan<'q>>, predicate: Expr<'q> },
+    Project { input: Box<Plan<'q>>, exprs: Vec<Expr<'q>> },
+    /// Emits the rows of `Query::with` at this position.
+    With(usize),
 }
 
 /// A complete `SELECT`: a plan, and the final projection, sort and limit.
 #[derive(Clone, Debug)]
 pub struct Query<'q> {
+    /// The named queries. Each runs once, before the plan, so all readers see
+    /// the same rows. A plan reads only those before it.
+    pub with: Vec<Plan<'q>>,
     pub plan: Plan<'q>,
     /// The output columns, then the sort keys.
     pub projection: Vec<Expr<'q>>,
