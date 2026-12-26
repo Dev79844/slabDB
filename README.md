@@ -23,8 +23,9 @@ query IR and a direct backend, is the last milestone. See
 ## Running
 
 ```sh
-cargo test                    # unit, SQL and TPC-H tests
-cargo bench                   # TPC-H Q1, Q3 and Q6
+cargo test                    # unit, SQL and small TPC-H tests
+cargo test --release          # also all 22 TPC-H queries at scale factor 1
+cargo bench                   # all 22 TPC-H queries; TPCH_SCALE=0.1 for less data
 cargo run --release           # SQL shell; the database is in ./data
 cargo run --release -- DIR 64 # another directory, 64 MiB buffer pool
 ```
@@ -37,12 +38,27 @@ SELECT capital, count(*), avg(area) FROM city GROUP BY capital ORDER BY 2 DESC L
 CHECKPOINT;
 ```
 
+## TPC-H
+
+The 22 queries are in [`tpch/`](./tpch). Their results at scale factor 1 agree
+with the official answers. The text differs from the specification in these
+points, so the times are not official TPC-H results:
+
+- The `FROM` lists have a different order, because there is no optimizer.
+- The columns are `DOUBLE` and `TEXT`, not `DECIMAL` and `CHAR`. Q6 has 0.05
+  and 0.07 as literals, because `0.06 + 0.01` is less than 0.07 in binary
+  floating point.
+- Q13 names its columns in the subquery, and Q15 uses `WITH`, not a view.
+
 ## Limits of the MVP
 
 - Data is safe only after `CHECKPOINT` or a clean exit. There is no WAL yet,
   and a crash during a checkpoint can lose data.
-- There is no `UPDATE`, `DELETE`, `DROP`, `HAVING`, outer join, subquery,
-  `DECIMAL` or index.
+- There is no `UPDATE`, `DELETE`, `DROP`, `SELECT DISTINCT`, right or full
+  outer join, `DECIMAL` or index.
+- A subquery can use columns of the query directly around it, only in `WHERE`.
+  `EXISTS` and `IN (SELECT ...)` cannot be part of an `OR`. A subquery that
+  gives one value must be an aggregate.
 - Joins run in the order of the `FROM` list. Name small tables first.
 - Hash tables and sorts use heap memory outside the buffer pool budget, and do
   not spill to disk.

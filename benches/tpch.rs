@@ -1,5 +1,6 @@
-//! TPC-H Q1, Q3 and Q6 on a warm buffer pool (ROADMAP P7). These numbers are
-//! the baseline for code generation (M9).
+//! All 22 TPC-H queries on official data and a warm buffer pool (ROADMAP P7).
+//! These numbers are the baseline for code generation (M9). `TPCH_SCALE` sets
+//! the scale factor; the default is 1, which is about 1 GB of text.
 
 #[allow(dead_code)] // The tests use more of it.
 #[path = "../tests/common/mod.rs"]
@@ -7,20 +8,23 @@ mod common;
 
 use std::time::Duration;
 
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use slabdb::db::Database;
 
 fn tpch(c: &mut Criterion) {
+    let scale = std::env::var("TPCH_SCALE").map_or(1.0, |s| s.parse().expect("a number"));
     let dir = tempfile::tempdir().unwrap();
-    let mut db = Database::open(dir.path().join("db"), 512 << 20).unwrap();
-    let data = common::load(&mut db, dir.path(), 250_000);
+    // At scale factor 1, all tables fit in the pool.
+    let mut db = Database::open(dir.path().join("db"), 2 << 30).unwrap();
+    common::load_official(&mut db, dir.path(), scale);
 
-    let mut group = c.benchmark_group("tpch");
-    group.throughput(Throughput::Elements(data.lines.len() as u64));
-    group.sample_size(30).warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(4));
-    for (name, sql) in [("q1", common::Q1), ("q3", common::Q3), ("q6", common::Q6)] {
-        group.bench_function(name, |b| b.iter(|| db.execute(sql).unwrap()));
+    // The scale is in the name, so that Criterion compares equal data only.
+    let mut group = c.benchmark_group(format!("tpch-sf{scale}"));
+    group.sample_size(10).warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(2));
+    for number in 1..=22 {
+        let sql = common::query(number);
+        group.bench_function(format!("q{number:02}"), |b| b.iter(|| db.execute(&sql).unwrap()));
     }
     group.finish();
 }

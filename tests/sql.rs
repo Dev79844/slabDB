@@ -80,6 +80,36 @@ fn expressions_follow_sql_rules() {
         ("x + NULL IS NULL", "true"),
         ("x NOT IN (2, NULL)", "NULL"),
         ("x IS NOT NULL", "true"),
+        // Dates.
+        ("date '2024-01-31' + interval '1' month", "2024-02-29"),
+        ("date '2024-03-31' - interval '4' month", "2023-11-30"),
+        ("date '2024-02-29' - interval '1' year", "2023-02-28"),
+        ("date '1998-12-01' - interval '90' day", "1998-09-02"),
+        ("extract(year from date '1995-12-31' + x)", "1996"),
+        // LIKE.
+        ("'green apple' LIKE 'green%'", "true"),
+        ("'a green apple' LIKE 'green%'", "false"),
+        ("'a green apple' LIKE '%green%'", "true"),
+        ("'aab' LIKE '%ab'", "true"),
+        ("'abcabd' LIKE '%ab_'", "true"),
+        ("'special requests' LIKE '%special%requests%'", "true"),
+        ("'requests special' LIKE '%special%requests%'", "false"),
+        ("'größe' LIKE 'gr__e'", "true"),
+        ("'größe' LIKE 'gr_e'", "false"),
+        ("'' LIKE '%'", "true"),
+        ("'' LIKE '_'", "false"),
+        ("'a' NOT LIKE 'a'", "false"),
+        ("NULL LIKE 'a'", "NULL"),
+        // SUBSTRING counts characters.
+        ("substring('größer' from 3 for 2)", "öß"),
+        ("substring('abc' from 2 for 9)", "bc"),
+        ("substring('abc' from 9 for 1)", ""),
+        ("substring('a text that is not inline' from 3 for 16)", "text that is not"),
+        // CASE takes the first condition that is true, and not one that is NULL.
+        ("CASE WHEN NULL THEN 1 WHEN x = 1 THEN 2 WHEN true THEN 3 END", "2"),
+        ("CASE WHEN x = 2 THEN 1 END", "NULL"),
+        ("CASE WHEN x = 2 THEN 1 ELSE 0.5 END", "0.5"),
+        ("CASE WHEN x = 1 THEN 0 ELSE 1 / (x - 1) END", "0"),
     ] {
         assert_eq!(db.query(&format!("SELECT {expr} FROM one")), expected, "{expr}");
     }
@@ -164,6 +194,159 @@ fn sort_and_limit() {
     assert_eq!(db.query("SELECT s FROM t ORDER BY 1 DESC LIMIT 1"), "z");
     assert_eq!(db.query("SELECT s FROM t ORDER BY s LIMIT 0"), "");
     assert_eq!(db.db.execute("SELECT s FROM t LIMIT 3").unwrap().rows.len(), 3);
+}
+
+#[test]
+fn a_repeated_condition_in_an_or_keeps_its_meaning() {
+    let mut db = db("CREATE TABLE t (a BIGINT, b BIGINT);
+        INSERT INTO t VALUES (1, 1), (1, 2), (1, 3), (2, 1), (NULL, 1)");
+    assert_eq!(db.query("SELECT a, b FROM t WHERE a = 1 AND b = 1 OR a = 1 AND b = 2 ORDER BY b"), "1,1 1,2");
+    assert_eq!(db.query("SELECT count(*) FROM t WHERE a = 1 OR a = 1 AND b = 2"), "3");
+    assert_eq!(db.query("SELECT count(*) FROM t WHERE a = 1 AND b = 3 OR b = 1"), "4");
+}
+
+#[test]
+fn having_filters_groups() {
+    let mut db = db("CREATE TABLE t (g TEXT, x BIGINT);
+        INSERT INTO t VALUES ('a', 1), ('a', 2), ('b', 5), ('c', NULL)");
+    assert_eq!(db.query("SELECT g FROM t GROUP BY g HAVING count(*) > 1"), "a");
+    assert_eq!(db.query("SELECT g FROM t GROUP BY g HAVING sum(x) > 2 ORDER BY g"), "a b");
+    assert_eq!(
+        db.query("SELECT g FROM t GROUP BY g HAVING sum(x) > (SELECT avg(x) FROM t) ORDER BY g"),
+        "a b"
+    );
+    assert_eq!(db.query("SELECT 1 FROM t HAVING count(*) > 9"), "");
+    assert_eq!(db.query("SELECT 1 FROM t HAVING true"), "1");
+}
+
+#[test]
+fn distinct_aggregates_count_each_value_once() {
+    let mut db = db("CREATE TABLE t (g TEXT, x BIGINT);
+        INSERT INTO t VALUES ('a', 1), ('a', 1), ('a', 2), ('a', NULL), ('b', NULL)");
+    assert_eq!(
+        db.query("SELECT g, count(DISTINCT x), sum(DISTINCT x) FROM t GROUP BY g ORDER BY g"),
+        "a,2,3 b,0,NULL"
+    );
+    assert_eq!(db.query("SELECT count(DISTINCT x) FROM t"), "2");
+    assert_eq!(db.query("SELECT count(DISTINCT x) FROM t WHERE x > 9"), "0");
+}
+
+/// Outer rows with a match, without a match, and with a NULL key.
+fn outer_and_inner() -> Db {
+    db("CREATE TABLE o (k BIGINT, v BIGINT);
+        INSERT INTO o VALUES (1, 10), (2, 20), (3, 30), (NULL, 40);
+        CREATE TABLE i (k BIGINT, w BIGINT);
+        INSERT INTO i VALUES (1, 5), (1, 15), (2, 25), (NULL, 1), (9, 9)")
+}
+
+#[test]
+fn left_join_keeps_rows_without_a_match() {
+    let mut db = outer_and_inner();
+    assert_eq!(
+        db.query("SELECT v, w FROM o LEFT JOIN i ON o.k = i.k ORDER BY v, w"),
+        "10,5 10,15 20,25 30,NULL 40,NULL"
+    );
+    // A condition in ON decides what matches; in WHERE it removes rows.
+    assert_eq!(
+        db.query("SELECT v, w FROM o LEFT OUTER JOIN i ON o.k = i.k AND w > 10 AND v < 20 ORDER BY v"),
+        "10,15 20,NULL 30,NULL 40,NULL"
+    );
+    assert_eq!(db.query("SELECT v FROM o LEFT JOIN i ON o.k = i.k WHERE w > 10 ORDER BY v"), "10 20");
+    assert_eq!(db.query("SELECT v FROM o LEFT JOIN i ON o.k = i.k WHERE w IS NULL ORDER BY v"), "30 40");
+    assert_eq!(db.query("SELECT v FROM o LEFT JOIN i ON o.k = i.k WHERE v + w = 25"), "10");
+    // A join after a left join.
+    assert_eq!(
+        db.query("SELECT o.v, p.v FROM o LEFT JOIN i ON o.k = i.k AND w > 10
+                  JOIN o p ON o.v = p.v ORDER BY 1"),
+        "10,10 20,20 30,30 40,40"
+    );
+    // The right side can be empty, or have no column in use.
+    assert_eq!(db.query("SELECT count(*), count(w) FROM o LEFT JOIN i ON o.k = i.k AND w > 99"), "4,0");
+    assert_eq!(db.query("SELECT count(*) FROM o LEFT JOIN i ON true"), "20");
+}
+
+#[test]
+fn exists_and_in_test_for_a_match_only_once() {
+    let mut db = outer_and_inner();
+    for (condition, expected) in [
+        ("EXISTS (SELECT * FROM i WHERE i.k = o.k)", "10 20"),
+        ("NOT EXISTS (SELECT * FROM i WHERE i.k = o.k)", "30 40"),
+        ("EXISTS (SELECT * FROM i WHERE i.k = o.k AND w > v)", "10 20"),
+        ("EXISTS (SELECT * FROM i WHERE i.k <> o.k AND w > v)", "10"),
+        ("NOT EXISTS (SELECT * FROM i WHERE w > v)", "30 40"),
+        ("EXISTS (SELECT * FROM i WHERE w = 9)", "10 20 30 40"),
+        ("EXISTS (SELECT * FROM i WHERE w = 0)", ""),
+        ("k IN (SELECT k FROM i)", "10 20"),
+        ("k IN (SELECT k FROM i WHERE w > v)", "10 20"),
+        ("k IN (SELECT k FROM i GROUP BY k HAVING count(*) > 1)", "10"),
+        // NOT IN is unknown if a NULL is on one of the sides...
+        ("k NOT IN (SELECT k FROM i)", ""),
+        ("k NOT IN (SELECT k FROM i WHERE k IS NOT NULL)", "30"),
+        // ... but nothing is in an empty set.
+        ("k NOT IN (SELECT k FROM i WHERE w = 0)", "10 20 30 40"),
+        ("k IN (SELECT i.k FROM i WHERE w > (SELECT avg(j.w) FROM i j WHERE j.k = i.k))", "10"),
+    ] {
+        let sql = format!("SELECT v FROM o WHERE {condition} ORDER BY v");
+        assert_eq!(db.query(&sql), expected, "{condition}");
+    }
+    // The condition applies between two joins.
+    assert_eq!(
+        db.query("SELECT o.v, p.v FROM o, o p WHERE o.k IN (SELECT k FROM i) AND o.k = p.k ORDER BY 1"),
+        "10,10 20,20"
+    );
+}
+
+#[test]
+fn a_scalar_subquery_is_one_value_per_outer_row() {
+    let mut db = outer_and_inner();
+    for (condition, expected) in [
+        ("v > (SELECT avg(w) FROM i)", "20 30 40"),
+        ("v = (SELECT avg(w) FROM i WHERE i.k = o.k)", "10"),
+        ("v < (SELECT max(w) FROM i WHERE k = o.k)", "10 20"),
+        // No match: SUM is NULL, but COUNT is 0.
+        ("(SELECT sum(w) FROM i WHERE i.k = o.k) IS NULL", "30 40"),
+        ("(SELECT count(*) FROM i WHERE i.k = o.k) = 0", "30 40"),
+        ("(SELECT 1 + count(w) FROM i WHERE i.k = o.k) < 3", "20 30 40"),
+        ("(SELECT min(w) FROM i) + (SELECT max(w) FROM i WHERE i.k = o.k) = 16", "10"),
+        ("(SELECT max(w) FROM i WHERE w > 99) IS NULL", "10 20 30 40"),
+    ] {
+        let sql = format!("SELECT v FROM o WHERE {condition} ORDER BY v");
+        assert_eq!(db.query(&sql), expected, "{condition}");
+    }
+    assert_eq!(db.query("SELECT v - (SELECT min(v) FROM o) FROM o ORDER BY v"), "0 10 20 30");
+    // Subqueries do not change the columns that a later join reads.
+    assert_eq!(
+        db.query("SELECT o.v, p.v FROM o, o p WHERE o.v > (SELECT avg(w) FROM i)
+                  AND o.v = p.v ORDER BY 1"),
+        "20,20 30,30 40,40"
+    );
+}
+
+#[test]
+fn derived_tables_and_named_queries_act_as_tables() {
+    let mut db = outer_and_inner();
+    assert_eq!(
+        db.query("SELECT n, count(*) FROM (SELECT k, count(*) AS n FROM i GROUP BY k) AS c
+                  GROUP BY n ORDER BY n"),
+        "1,3 2,1"
+    );
+    assert_eq!(
+        db.query("SELECT v, s FROM o, (SELECT k, sum(w) AS s FROM i GROUP BY k) t
+                  WHERE o.k = t.k AND s > 20"),
+        "20,25"
+    );
+    assert_eq!(
+        db.query("SELECT v, s FROM o LEFT JOIN (SELECT k, sum(w) AS s FROM i GROUP BY k) t
+                  ON o.k = t.k ORDER BY v"),
+        "10,20 20,25 30,NULL 40,NULL"
+    );
+    // One named query can read another one, and can be read twice.
+    assert_eq!(
+        db.query("WITH a AS (SELECT k, sum(w) AS s FROM i GROUP BY k),
+                       b AS (SELECT max(s) AS m FROM a)
+                  SELECT a.k FROM a, b WHERE s = m AND s = (SELECT max(s) FROM a)"),
+        "2"
+    );
 }
 
 #[test]
@@ -297,7 +480,27 @@ fn wrong_statements_are_rejected() {
         ("SELECT x FROM t ORDER BY 2", "position"),
         ("SELECT x + 1 FROM t", "out of range"),
         ("SELECT x / 0 FROM t", "zero"),
-        ("SELECT x FROM t LEFT JOIN t u ON true", "expected"),
+        ("SELECT x FROM t RIGHT JOIN t u ON true", "expected"),
+        ("SELECT x FROM t HAVING x", "GROUP BY"),
+        ("SELECT CASE WHEN x THEN 1 END FROM t", "WHEN"),
+        ("SELECT CASE WHEN true THEN 1 ELSE 'a' END FROM t", "combine"),
+        ("SELECT x LIKE 'a' FROM t", "LIKE"),
+        ("SELECT d + interval '1' month FROM t", "literal"),
+        ("SELECT count(DISTINCT x), sum(x) FROM t", "DISTINCT"),
+        ("SELECT x FROM (SELECT x FROM t)", "a name for the subquery"),
+        ("SELECT x FROM (SELECT x, x FROM t) a", "more than one column"),
+        ("SELECT x FROM (SELECT x FROM t LIMIT 1) a", "LIMIT"),
+        ("SELECT x FROM t WHERE x = (SELECT x FROM t)", "one aggregate"),
+        ("SELECT x FROM t WHERE x IN (SELECT x, s FROM t)", "one column"),
+        ("SELECT x FROM t WHERE x IN (SELECT s FROM t)", "compare"),
+        ("SELECT x FROM t WHERE x = 1 OR EXISTS (SELECT * FROM t)", "condition of WHERE"),
+        ("SELECT x FROM t WHERE EXISTS (SELECT * FROM t u WHERE nope = 1)", "does not exist"),
+        ("SELECT x FROM t WHERE EXISTS (SELECT count(*) FROM t)", "without aggregates"),
+        (
+            "SELECT x FROM t WHERE x < (SELECT sum(u.x) FROM t u WHERE u.x > t.x)",
+            "inner = outer",
+        ),
+        ("INSERT INTO t VALUES ((SELECT max(x) FROM t), 's', NULL)", "not permitted"),
         ("SELECT DISTINCT x FROM t", "expected"),
         ("SELECT 1e5 FROM t", "number"),
         ("SELECT 'open FROM t", "closing"),

@@ -15,13 +15,13 @@
 mod index;
 mod sink;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::buffer::BufferManager;
 use crate::catalog::Catalog;
 use crate::error::DbResult;
-use crate::plan::{CmpOp, EvalError, Expr, Plan, PruneTerm, Query};
+use crate::plan::{CmpOp, EvalError, Expr, JoinKind, Plan, PruneTerm, Query};
 use crate::storage::block::{BlockMeta, ColumnView};
 use crate::storage::page::PageId;
 use crate::string::{Arena, Bump};
@@ -45,11 +45,20 @@ pub struct Executor<'e, 'q> {
     pub threads: usize,
     pub arena: &'q Arena,
     pub stats: Stats,
+    /// The results of the named queries.
+    pub with: Vec<Rows<'q>>,
+}
+
+/// Materialised rows, one after the other.
+#[derive(Clone)]
+pub struct Rows<'q> {
+    width: usize,
+    values: Arc<Vec<Value<'q>>>,
 }
 
 enum Source<'p, 'q> {
     Table { scan: Scan<'p, 'q>, blocks: Vec<PageId>, tail: Option<Vec<u8>> },
-    Rows { width: usize, values: Vec<Value<'q>> },
+    Rows(Rows<'q>),
 }
 
 struct Scan<'p, 'q> {
@@ -63,33 +72,54 @@ struct Scan<'p, 'q> {
 
 enum Op<'p, 'q> {
     Probe {
+        kind: JoinKind,
         table: JoinTable<'q>,
         build_keys: &'p [Expr<'q>],
         probe_keys: &'p [Expr<'q>],
         residual: Option<&'p Expr<'q>>,
     },
     Project(&'p [Expr<'q>]),
+    Filter(&'p Expr<'q>),
 }
 
 struct Pipeline<'p, 'q> {
     source: Source<'p, 'q>,
     ops: Vec<Op<'p, 'q>>,
-    /// Width of the tuple that leaves each operator.
-    widths: Vec<usize>,
+    /// Registers that each operator needs to build its output tuple.
+    registers: Vec<usize>,
+    /// Width of the tuple that leaves the last operator.
+    width: usize,
 }
 
-impl Pipeline<'_, '_> {
-    fn output_width(&self) -> usize {
-        self.widths.last().copied().unwrap_or(match &self.source {
+impl<'p, 'q> Pipeline<'p, 'q> {
+    fn new(source: Source<'p, 'q>) -> Self {
+        let width = match &source {
             Source::Table { scan, .. } => scan.columns.len(),
-            Source::Rows { width, .. } => *width,
-        })
+            Source::Rows(rows) => rows.width,
+        };
+        Pipeline { source, ops: Vec::new(), registers: Vec::new(), width }
+    }
+
+    fn add(&mut self, op: Op<'p, 'q>) {
+        let (registers, width) = match &op {
+            Op::Project(exprs) => (exprs.len(), exprs.len()),
+            // Both pass on their input tuple.
+            Op::Filter(_) => (0, self.width),
+            Op::Probe { kind, table, .. } => {
+                let both = table.width + self.width;
+                let emits_both = matches!(kind, JoinKind::Inner | JoinKind::Left);
+                (both, if emits_both { both } else { self.width })
+            }
+        };
+        self.ops.push(op);
+        self.registers.push(registers);
+        self.width = width;
     }
 
     fn morsels(&self) -> usize {
         match &self.source {
             Source::Table { blocks, tail, .. } => blocks.len() + tail.is_some() as usize,
-            Source::Rows { width, values } => (values.len() / width).div_ceil(MORSEL_ROWS),
+            Source::Rows(rows) => (rows.values.len() / rows.width).div_ceil(MORSEL_ROWS),
         }
     }
 }
@@ -97,10 +127,16 @@ impl Pipeline<'_, '_> {
 impl<'q> Executor<'_, 'q> {
     /// Runs a query. Rows end with the sort keys, after the output columns.
     pub fn run(&mut self, query: &Query<'q>) -> DbResult<Vec<Vec<Value<'q>>>> {
-        let mut pipeline = self.pipeline(&query.plan)?;
-        pipeline.ops.push(Op::Project(&query.projection));
-        pipeline.widths.push(query.projection.len());
         let arena = self.arena;
+        for plan in &query.with {
+            let pipeline = self.pipeline(plan)?;
+            let sinks = self.drive(&pipeline, || Collect::new(&[], None, Bump::new(arena)))?;
+            let values = Arc::new(Collect::merge(sinks).concat());
+            let width = pipeline.width;
+            self.with.push(Rows { width, values });
+        }
+        let mut pipeline = self.pipeline(&query.plan)?;
+        pipeline.add(Op::Project(&query.projection));
         let sinks = self.drive(&pipeline, || {
             Collect::new(&query.descending, query.limit, Bump::new(arena))
         })?;
@@ -114,18 +150,18 @@ impl<'q> Executor<'_, 'q> {
         match plan {
             Plan::Scan { table, columns, filter, prune } => {
                 let source = self.scan(table, columns, filter.as_ref(), prune)?;
-                Ok(Pipeline { source, ops: Vec::new(), widths: Vec::new() })
+                Ok(Pipeline::new(source))
             }
-            Plan::HashJoin { build, probe, build_keys, probe_keys, residual } => {
+            Plan::HashJoin { kind, build, probe, build_keys, probe_keys, residual } => {
                 let input = self.pipeline(build)?;
                 let sinks =
                     self.drive(&input, || JoinBuild::new(build_keys, Bump::new(arena)))?;
-                let table = JoinTable::merge(sinks, input.output_width());
+                let table = JoinTable::merge(sinks, input.width);
                 drop(input);
 
                 let mut output = self.pipeline(probe)?;
-                output.widths.push(table.width + output.output_width());
-                output.ops.push(Op::Probe {
+                output.add(Op::Probe {
+                    kind: *kind,
                     table,
                     build_keys,
                     probe_keys,
@@ -138,9 +174,20 @@ impl<'q> Executor<'_, 'q> {
                 let sinks = self
                     .drive(&input, || GroupTable::new(groups, aggregates, Bump::new(arena)))?;
                 let values = GroupTable::merge(sinks)?;
-                let source = Source::Rows { width: groups.len() + aggregates.len(), values };
-                Ok(Pipeline { source, ops: Vec::new(), widths: Vec::new() })
+                let width = groups.len() + aggregates.len();
+                Ok(Pipeline::new(Source::Rows(Rows { width, values: Arc::new(values) })))
             }
+            Plan::Filter { input, predicate } => {
+                let mut output = self.pipeline(input)?;
+                output.add(Op::Filter(predicate));
+                Ok(output)
+            }
+            Plan::Project { input, exprs } => {
+                let mut output = self.pipeline(input)?;
+                output.add(Op::Project(exprs));
+                Ok(output)
+            }
+            Plan::With(i) => Ok(Pipeline::new(Source::Rows(self.with[*i].clone()))),
         }
     }
 
@@ -237,10 +284,10 @@ impl<'q> Executor<'_, 'q> {
         // Declared first: the registers borrow from the pinned block.
         let guard;
         let mut registers: Vec<Vec<Value>> =
-            pipeline.widths.iter().map(|&w| vec![Value::Null; w]).collect();
+            pipeline.registers.iter().map(|&w| vec![Value::Null; w]).collect();
         match &pipeline.source {
-            Source::Rows { width, values } => {
-                let rows = values.chunks_exact(*width);
+            Source::Rows(rows) => {
+                let rows = rows.values.chunks_exact(rows.width);
                 for row in rows.skip(morsel * MORSEL_ROWS).take(MORSEL_ROWS) {
                     push(&pipeline.ops, &mut registers, row, sink)?;
                     if sink.full() {
@@ -313,28 +360,54 @@ fn push<'a, 'q: 'a, S: Sink>(
             }
             push(ops, registers, out, sink)
         }
-        Op::Probe { table, build_keys, probe_keys, residual } => {
-            let Some(hash) = join_hash(probe_keys, row)? else { return Ok(()) };
-            out[table.width..].copy_from_slice(row);
-            'candidates: for id in table.index.candidates(hash) {
+        Op::Filter(predicate) => {
+            if predicate.accepts(row)? { push(ops, registers, row, sink) } else { Ok(()) }
+        }
+        Op::Probe { kind, table, build_keys, probe_keys, residual } => {
+            if *kind == JoinKind::NotIn && table.has_null_key {
+                return Ok(());
+            }
+            let (build_at, probe_at) =
+                if *kind == JoinKind::Inner { (0, table.width) } else { (row.len(), 0) };
+            out[probe_at..][..row.len()].copy_from_slice(row);
+            let hash = join_hash(probe_keys, row)?;
+            // Nothing is IN an empty set, not even NULL.
+            if *kind == JoinKind::NotIn && hash.is_none() && table.index.len() > 0 {
+                return Ok(());
+            }
+            let mut matched = false;
+            'candidates: for id in hash.into_iter().flat_map(|h| table.index.candidates(h)) {
                 let build_row = table.row(id);
                 for (b, p) in build_keys.iter().zip(*probe_keys) {
                     if b.eval(build_row)? != p.eval(row)? {
                         continue 'candidates;
                     }
                 }
-                out[..table.width].copy_from_slice(build_row);
+                out[build_at..][..table.width].copy_from_slice(build_row);
                 if let Some(residual) = residual
                     && !residual.accepts(out)?
                 {
                     continue;
+                }
+                matched = true;
+                if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                    break;
                 }
                 push(ops, registers, out, sink)?;
                 if sink.full() {
                     break;
                 }
             }
-            Ok(())
+            match (kind, matched) {
+                (JoinKind::Semi, true) | (JoinKind::Anti | JoinKind::NotIn, false) => {
+                    push(ops, registers, row, sink)
+                }
+                (JoinKind::Left, false) => {
+                    out[build_at..].fill(Value::Null);
+                    push(ops, registers, out, sink)
+                }
+                _ => Ok(()),
+            }
         }
     }
 }

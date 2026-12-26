@@ -55,11 +55,12 @@ pub struct JoinBuild<'p, 'q> {
     bump: Bump<'q>,
     hashes: Vec<u64>,
     values: Vec<Value<'q>>,
+    has_null_key: bool,
 }
 
 impl<'p, 'q> JoinBuild<'p, 'q> {
     pub fn new(keys: &'p [Expr<'q>], bump: Bump<'q>) -> Self {
-        JoinBuild { keys, bump, hashes: Vec::new(), values: Vec::new() }
+        JoinBuild { keys, bump, hashes: Vec::new(), values: Vec::new(), has_null_key: false }
     }
 }
 
@@ -68,6 +69,8 @@ impl Sink for JoinBuild<'_, '_> {
         if let Some(hash) = join_hash(self.keys, row)? {
             self.hashes.push(hash);
             self.values.extend(row.iter().map(|v| intern(&mut self.bump, *v)));
+        } else {
+            self.has_null_key = true;
         }
         Ok(())
     }
@@ -76,6 +79,8 @@ impl Sink for JoinBuild<'_, '_> {
 pub struct JoinTable<'q> {
     pub index: HashIndex,
     pub width: usize,
+    /// Rows with a NULL key are not in the table, because they match nothing.
+    pub has_null_key: bool,
     values: Vec<Value<'q>>,
 }
 
@@ -84,11 +89,12 @@ impl<'q> JoinTable<'q> {
         let rows = parts.iter().map(|p| p.hashes.len()).sum();
         let mut index = HashIndex::with_capacity(rows);
         let mut values = Vec::with_capacity(rows * width);
+        let has_null_key = parts.iter().any(|p| p.has_null_key);
         for mut part in parts {
             part.hashes.iter().for_each(|&h| _ = index.insert(h));
             values.append(&mut part.values);
         }
-        JoinTable { index, width, values }
+        JoinTable { index, width, has_null_key, values }
     }
 
     pub fn row(&self, id: usize) -> &[Value<'q>] {

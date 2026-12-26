@@ -75,11 +75,11 @@ An Umbra clone that is slow has missed the point. The numbers must exist
 | M1   | Type system         | Scalar types, NULL handling, **German strings** (16 bytes: length, 4-byte prefix, pointer-or-inline, storage class), comparison and hashing | ✅ shipped. Every type round-trips and compares; the string prefix fast path is proven by test |
 | M2   | B+-tree             | Optimistic lock coupling — which forces the buffer-manager rework: **pointer swizzling** and **versioned latches** replacing the global mutex | Multi-threaded insert/lookup/scan stress test passes; no global mutex on the read path |
 | M3   | Table storage       | Chunked columnar data blocks, per-block lightweight compression, small materialized aggregates (SMAs) for scan pruning, TIDs | 🔶 MVP shipped, without compression and TIDs. A 10M-row table builds and scans with predicate pruning |
-| M4   | SQL front end       | Hand-written lexer, recursive-descent parser (Pratt for expressions), catalog, binder producing relational algebra | ✅ MVP subset shipped. Parses and binds a TPC-H-shaped subset |
+| M4   | SQL front end       | Hand-written lexer, recursive-descent parser (Pratt for expressions), catalog, binder producing relational algebra | ✅ MVP subset shipped. Parses and binds all 22 TPC-H queries |
 | M5   | Executor v1         | Push-based interpreted pipelines: scan, filter, project, hash join, hash aggregate, sort, limit | ✅ shipped. **First end-to-end `SELECT`.** The "it's a database" moment |
 | M6   | Parallelism         | Morsel-driven task scheduler, work-stealing worker pool, parallel scan/join/aggregate | 🔶 MVP shipped: shared morsel counter, serial merge; scaling not measured. Near-linear scaling on a multi-core aggregation |
 | M7   | Transactions        | HyPer-style MVCC (undo-buffer version chains), WAL, group commit, recovery | Crash-injection test recovers to a consistent state |
-| M8   | Optimizer           | Arbitrary subquery unnesting, sampling-based cardinality estimation, DPhyp join ordering with greedy fallback | TPC-H plans are sane; measurable speedup over M5 plans |
+| M8   | Optimizer           | Arbitrary subquery unnesting (🔶 the binder already unnests what TPC-H needs), sampling-based cardinality estimation, DPhyp join ordering with greedy fallback | TPC-H plans are sane; measurable speedup over M5 plans |
 | M9   | Codegen             | Own IR and machine-code backend, adaptive tier switching against the M5 interpreter | The compiled tier beats the interpreter past a measured crossover point |
 
 ### Sequencing rationale

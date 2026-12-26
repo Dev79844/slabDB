@@ -242,6 +242,23 @@ pub fn parse_date(s: &str) -> Option<i32> {
     (civil_from_days(days) == (y, m, d)).then_some(days)
 }
 
+pub fn year(day: i32) -> i64 {
+    civil_from_days(day).0 as i64
+}
+
+/// Moves a date by whole months. A day that the month does not have becomes
+/// the last day of the month.
+pub fn add_months(day: i32, months: i32) -> Option<i32> {
+    let (y, m, d) = civil_from_days(day);
+    let month = y.checked_mul(12)?.checked_add(m - 1)?.checked_add(months)?;
+    let (y, m) = (month.div_euclid(12), month.rem_euclid(12) + 1);
+    // Reject years that the calendar algorithm cannot calculate.
+    if !(-1_000_000..=1_000_000).contains(&y) {
+        return None;
+    }
+    (1..=d).rev().map(|d| days_from_civil(y, m, d)).find(|&day| civil_from_days(day).1 == m)
+}
+
 // Howard Hinnant's algorithms, https://howardhinnant.github.io/date_algorithms.html
 // Years start in March, so the leap day is the last day of a year.
 

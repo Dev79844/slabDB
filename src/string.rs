@@ -87,6 +87,26 @@ impl<'a> GermanString<'a> {
         unsafe { std::slice::from_raw_parts(start, self.len()) }
     }
 
+    /// Up to `count` characters from character `from`, counted from 0.
+    pub fn substring(self, from: usize, count: usize) -> Self {
+        let bytes = self.as_bytes();
+        // A UTF-8 character starts at each byte that is not 0b10xx_xxxx.
+        let mut starts =
+            (0..bytes.len()).filter(|&i| bytes[i] & 0xC0 != 0x80).chain([bytes.len()]);
+        let Some(start) = starts.nth(from) else { return Self::new(&[]) };
+        let end = match count {
+            0 => start,
+            n => starts.nth(n - 1).unwrap_or(bytes.len()),
+        };
+        Self::try_inline(&bytes[start..end]).unwrap_or_else(|| {
+            // SAFETY: a part that is too long to be inline comes from a string
+            // that is not inline either, so `ptr` borrows its bytes for `'a`.
+            Self::new(unsafe {
+                std::slice::from_raw_parts(self.tail.ptr.add(start), end - start)
+            })
+        })
+    }
+
     fn head(&self) -> (u32, [u8; 4]) {
         (self.len, self.prefix)
     }
